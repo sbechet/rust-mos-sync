@@ -2,7 +2,7 @@
 # Read and written only through scripts/lib.sh (ver_get / ver_set).
 
 [rust.stable]
-tag = "1.100.0"
+tag = "1.100.1"
 llvm_branch = "rustc/23.1-2026-07-22"
 llvm_commit = "0a5579eb649d3634a9c30ac873300cc2944fa070"
 
