@@ -1,0 +1,196 @@
+# install.ps1 [-Channel stable|beta] [-Toolchain <name>]
+#
+# Installs a rust-mos-sync release on Windows (x86_64): downloads the
+# toolchain (rustc, cargo, MOS core/alloc) and the llvm-mos SDK (linkers,
+# C runtime, mos-sim) it was built against, verifies both, unpacks them under
+# %LOCALAPPDATA%\rust-mos\, and links the toolchain into rustup. The Windows
+# counterpart of install.sh; uploaded as a release asset by
+# .github/workflows/release.yml, which fills in @SDK_RELEASE@,
+# @SDK_SHA256_WINDOWS@ and @RELEASE_TAG@ so this script always matches the
+# SDK the release it ships with was tested against.
+#
+# It changes nothing else: no PATH edit, no ~/.cargo/config.toml, and the SDK
+# bin\ is never put on PATH (the SDK README warns it conflicts with an
+# installed LLVM). Instead it writes mos-env.ps1 and mos-env.cmd into the SDK
+# directory: they set CARGO_TARGET_<TARGET>_LINKER for every MOS target,
+# because the Windows SDK ships the platform linker drivers as .bat files,
+# which rustc does not find by the bare name in the target specs.
+#
+# Usage (PowerShell 5.1 or 7):
+#   .\install-stable.ps1                       # stable, linked as "mos-stable"
+#   .\install-beta.ps1                         # beta (the beta release's script), "mos-beta"
+#   .\install-stable.ps1 -Toolchain mos        # custom rustup toolchain name
+#   irm https://github.com/sbechet/rust-mos-sync/releases/latest/download/install-stable.ps1 | iex
+# -BaseUrl / -SdkBaseUrl (http(s):// or file:///) override where the
+# toolchain and the SDK archive are downloaded from (for testing).
+[CmdletBinding()]
+param(
+    [ValidateSet('stable', 'beta')] [string] $Channel = 'stable',
+    [string] $Toolchain = '',
+    [string] $BaseUrl = '',
+    [string] $SdkBaseUrl = ''
+)
+# Everything runs inside a function, so `irm ... | iex` (which runs in the
+# caller's scope) leaves the user's session settings alone.
+function Install-RustMos([string] $Channel, [string] $Toolchain, [string] $BaseUrl,
+                         [string] $SdkBaseUrl, [bool] $ChannelGiven) {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with it on (5.1)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+    $repo = 'sbechet/rust-mos-sync'
+    $sdkRelease = '@SDK_RELEASE@'
+    $sdkSha256 = '@SDK_SHA256_WINDOWS@'
+    $releaseTag = '@RELEASE_TAG@'
+    $hostTriple = 'x86_64-pc-windows-msvc'
+    $sdkAsset = 'llvm-mos-windows.7z'
+    # The rolling beta release's own installer installs beta by default (so
+    # `irm .../install-beta.ps1 | iex` needs no argument).
+    if ($releaseTag -eq 'beta' -and -not $ChannelGiven) { $Channel = 'beta' }
+    if (-not $Toolchain) { $Toolchain = "mos-$Channel" }
+
+    if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+        throw 'only x86_64 Windows hosts are published so far'
+    }
+    if ($sdkRelease.StartsWith('@') -or $sdkSha256.StartsWith('@')) {
+        throw 'this is the unrendered template (config/install.ps1.in): download install-<channel>.ps1 from a release instead'
+    }
+    # release.yml fills in the tag of the release this script is attached to, so
+    # an old release installs itself, not whatever is newest.
+    if ($releaseTag.StartsWith('@')) {
+        if ($Channel -eq 'beta') { $releaseTag = 'beta' }
+        else { $releaseTag = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest").tag_name }
+    }
+    if (-not $releaseTag) { throw "no $Channel release found on $repo" }
+    if (-not $BaseUrl) { $BaseUrl = "https://github.com/$repo/releases/download/$releaseTag" }
+    if (-not $SdkBaseUrl) { $SdkBaseUrl = "https://github.com/llvm-mos/llvm-mos-sdk/releases/download/$sdkRelease" }
+
+    $dest = Join-Path $env:LOCALAPPDATA 'rust-mos'
+    $toolchainDir = Join-Path $dest "$releaseTag-$hostTriple"
+    $sdkDir = Join-Path $dest "sdk-$sdkRelease"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("rust-mos-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+
+    function Get-Asset([string] $Url, [string] $OutFile) {
+        $uri = [Uri] $Url
+        if ($uri.IsFile) { Copy-Item -LiteralPath $uri.LocalPath $OutFile }
+        else { Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile }
+    }
+
+    function Assert-Sha256([string] $File, [string] $Expected, [string] $What) {
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLowerInvariant()
+        if (-not $Expected -or $actual -ne $Expected.ToLowerInvariant()) {
+            throw "checksum mismatch for $What (expected '$Expected', got '$actual')"
+        }
+    }
+
+    # Expand-Archive2 <archive> <dir>: unpacks a .tar.xz or .7z with Windows' own
+    # tar.exe (bsdtar), else 7z.exe. Leaves the archive's top directory in place.
+    function Expand-Archive2([string] $Archive, [string] $Dir) {
+        New-Item -ItemType Directory -Force $Dir | Out-Null
+        $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (Test-Path $tar) {
+            & $tar -xf $Archive -C $Dir
+            if ($LASTEXITCODE -eq 0) { return }
+            Write-Warning "tar.exe could not unpack $(Split-Path -Leaf $Archive), trying 7-Zip"
+        }
+        $7z = Get-Command 7z.exe -ErrorAction SilentlyContinue
+        if (-not $7z) {
+            foreach ($p in @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe")) {
+                if (Test-Path $p) { $7z = $p; break }
+            }
+        } else { $7z = $7z.Source }
+        if (-not $7z) { throw "cannot unpack ${Archive}: Windows' tar.exe failed and 7-Zip (7z.exe) is not installed" }
+        if ($Archive.EndsWith('.tar.xz')) {
+            & $7z x -y -bd "-o$tmp" $Archive | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z failed on $Archive" }
+            $Archive = Join-Path $tmp ([IO.Path]::GetFileNameWithoutExtension($Archive))
+        }
+        & $7z x -y -bd "-o$Dir" $Archive | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7z failed on $Archive" }
+    }
+
+    try {
+        Write-Host "Installing rust-mos $Channel ($releaseTag) for $hostTriple..."
+        $asset = "rust-mos-$Channel-$hostTriple.tar.xz"
+        $tarball = Join-Path $tmp $asset
+        Get-Asset "$BaseUrl/$asset" $tarball
+        Get-Asset "$BaseUrl/$asset.sha256" "$tarball.sha256"
+        # The .sha256 file is sha256sum output; compare the hash alone.
+        $expected = ((Get-Content -LiteralPath "$tarball.sha256" -TotalCount 1) -split '\s+')[0]
+        Assert-Sha256 $tarball $expected 'the toolchain download'
+        if (Test-Path $toolchainDir) { Remove-Item -Recurse -Force $toolchainDir }
+        Expand-Archive2 $tarball $toolchainDir
+        if (-not (Test-Path (Join-Path $toolchainDir 'bin\rustc.exe'))) { throw "unexpected toolchain layout in $asset" }
+
+        if (-not (Test-Path (Join-Path $sdkDir 'bin\mos-sim.exe'))) {
+            Write-Host "Installing the llvm-mos SDK ($sdkRelease)..."
+            $sdkArchive = Join-Path $tmp $sdkAsset
+            Get-Asset "$SdkBaseUrl/$sdkAsset" $sdkArchive
+            Assert-Sha256 $sdkArchive $sdkSha256 'the llvm-mos SDK download'
+            $unpack = Join-Path $tmp 'sdk'
+            Expand-Archive2 $sdkArchive $unpack
+            if (-not (Test-Path (Join-Path $unpack 'llvm-mos\bin\mos-sim.exe'))) { throw "unexpected SDK layout in $sdkAsset" }
+            if (Test-Path $sdkDir) { Remove-Item -Recurse -Force $sdkDir }
+            New-Item -ItemType Directory -Force $dest | Out-Null
+            Move-Item (Join-Path $unpack 'llvm-mos') $sdkDir
+        }
+
+        # The linker driver of each MOS target: the SDK platform between "mos-"
+        # and "-none" (mos-nes-nrom-none -> mos-nes-nrom-clang), except
+        # mos-unknown-none -> mos-clang and mos-a2-none -> mos-apple2-clang;
+        # the same list and rule as docker/Dockerfile and scripts/lib.sh.
+        $targets = @(
+            'mos-unknown-none', 'mos-sim-none', 'mos-c64-none', 'mos-nes-nrom-none', 'mos-atari8-dos-none',
+            'mos-a2-none', 'mos-atari2600-3e-none', 'mos-atari2600-4k-none', 'mos-atari5200-supercart-none',
+            'mos-atari8-cart-megacart-none', 'mos-atari8-cart-std-none', 'mos-atari8-cart-xegs-none',
+            'mos-c128-none', 'mos-cpm65-none', 'mos-cx16-none', 'mos-dodo-none', 'mos-eater-none', 'mos-fds-none',
+            'mos-geos-cbm-none', 'mos-lynx-bll-none', 'mos-mega65-none', 'mos-neo6502-none',
+            'mos-nes-action53-none', 'mos-nes-cnrom-none', 'mos-nes-gtrom-none', 'mos-nes-mmc1-none',
+            'mos-nes-mmc3-none', 'mos-nes-unrom-512-none', 'mos-nes-unrom-none', 'mos-osi-c1p-none',
+            'mos-pce-cd-none', 'mos-pce-none', 'mos-pet-none', 'mos-rp6502-none', 'mos-rpc8e-none',
+            'mos-supervision-none', 'mos-vic20-none')
+        $ps1 = @('# Generated by the rust-mos installer: dot-source it (. .\mos-env.ps1) to point',
+                 '# cargo at the llvm-mos SDK linker drivers. Changes only the current shell.')
+        $cmd = @('@echo off', 'rem Generated by the rust-mos installer: run it (call mos-env.cmd) to point',
+                 'rem cargo at the llvm-mos SDK linker drivers. Changes only the current shell.')
+        foreach ($t in $targets) {
+            $platform = $t.Substring(4, $t.Length - 9)
+            switch ($platform) {
+                'unknown' { $driver = 'mos-clang.exe' }
+                'a2' { $driver = 'mos-apple2-clang.bat' }
+                default { $driver = "mos-$platform-clang.bat" }
+            }
+            $path = Join-Path $sdkDir "bin\$driver"
+            if (-not (Test-Path $path)) { Write-Warning "no linker driver $driver for $t in the SDK"; continue }
+            $var = 'CARGO_TARGET_' + $t.ToUpperInvariant().Replace('-', '_') + '_LINKER'
+            $ps1 += "`$env:$var = '" + $path.Replace("'", "''") + "'"
+            $cmd += "set `"$var=$path`""
+        }
+        Set-Content -LiteralPath (Join-Path $sdkDir 'mos-env.ps1') -Value $ps1 -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $sdkDir 'mos-env.cmd') -Value $cmd -Encoding ASCII
+
+        $envPs1 = Join-Path $sdkDir 'mos-env.ps1'
+        $envCmd = Join-Path $sdkDir 'mos-env.cmd'
+        if (Get-Command rustup -ErrorAction SilentlyContinue) {
+            & rustup toolchain link $Toolchain $toolchainDir
+            if ($LASTEXITCODE -ne 0) { throw 'rustup toolchain link failed' }
+            Write-Host ''
+            Write-Host 'Installed. In each new shell, set the MOS linkers first, then build:'
+            Write-Host "  PowerShell:  . '$envPs1'"
+            Write-Host "  cmd.exe:     call `"$envCmd`""
+            Write-Host "  cargo +$Toolchain build --release --target mos-c64-none"
+        } else {
+            Write-Host ''
+            Write-Host "rustup not found - toolchain left unlinked at: $toolchainDir"
+            Write-Host 'Install rustup and re-run, or link it yourself:'
+            Write-Host "  rustup toolchain link $Toolchain `"$toolchainDir`""
+            Write-Host "MOS linker variables: . '$envPs1'  (or: call `"$envCmd`")"
+        }
+    } finally {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
+}
+
+Install-RustMos -Channel $Channel -Toolchain $Toolchain -BaseUrl $BaseUrl -SdkBaseUrl $SdkBaseUrl `
+    -ChannelGiven $PSBoundParameters.ContainsKey('Channel')

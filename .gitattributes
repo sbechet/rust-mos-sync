@@ -1,0 +1,11 @@
+# Keep every checkout LF, also on Windows clones with core.autocrlf=true:
+# bash scripts, versions.toml and the templates must stay LF to run and to be
+# rewritten byte-for-byte by scripts/lib.sh.
+* text=auto eol=lf
+# Patch series are applied with `git am --keep-cr`; some hunks carry CRs of
+# their own (patches/llvm/22.1/0001). Never convert them.
+*.patch -text
+# Compared byte-for-byte with mos-sim output by scripts/test.sh.
+tests/programs/**/expected.* -text
+# cmd.exe mis-parses labels and `for /f` in LF-only batch files.
+*.cmd text eol=crlf

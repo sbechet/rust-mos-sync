@@ -25,7 +25,7 @@
 #
 # Building and testing the result is the caller's job (llvm-bump.yml).
 . "$(dirname "$0")/lib.sh"
-need git python3
+need_python; need git
 
 continue_=0
 if [ "${1:-}" = --continue ]; then continue_=1; shift; fi

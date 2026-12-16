@@ -167,6 +167,36 @@ Then `cargo +mos-stable build --release --target mos-c64-none` (add the SDK's
 `bin/`, printed by the installer, to `PATH`, or set the
 `CARGO_TARGET_*_LINKER` variables as the Docker image does).
 
+## Install on Windows
+
+Windows 10/11 x64 (`x86_64-pc-windows-msvc`), PowerShell 5.1 or 7. Downloads
+the toolchain and the Windows llvm-mos SDK it was built against, verifies them,
+unpacks under `%LOCALAPPDATA%\rust-mos\` and, if `rustup` is installed, links
+it as a toolchain. It changes nothing else: no `PATH` edit, no
+`~/.cargo/config.toml`, and the SDK `bin\` is never put on `PATH` (the SDK warns
+it conflicts with an installed LLVM).
+
+```powershell
+# latest stable
+irm https://github.com/sbechet/rust-mos-sync/releases/latest/download/install-stable.ps1 | iex
+# the rolling beta preview
+irm https://github.com/sbechet/rust-mos-sync/releases/download/beta/install-beta.ps1 | iex
+```
+
+The Windows SDK ships its platform linker drivers as `.bat` files
+(`mos-c64-clang.bat`), which rustc does not find by the name built into the
+target specs. The installer therefore writes `mos-env.ps1` and `mos-env.cmd`
+into the SDK directory; they set `CARGO_TARGET_<TARGET>_LINKER` for every MOS
+target in the current shell only:
+
+```powershell
+. "$env:LOCALAPPDATA\rust-mos\sdk-v23.2.0\mos-env.ps1"     # cmd.exe: call ...\mos-env.cmd
+cargo +mos-stable build --release --target mos-c64-none
+```
+
+`mos-sim.exe`, the simulator, is in the SDK's `bin\` (run it by its full path).
+The Docker image stays Linux-only.
+
 ## Building the toolchain from source
 
 ```sh
@@ -175,6 +205,39 @@ scripts/fetch.sh rust && scripts/apply.sh rust base-stable
 STAGE=1 scripts/build-rust.sh     # builds LLVM and fetches the llvm-mos SDK first
 scripts/test.sh
 ```
+
+### Building the toolchain on Windows
+
+The same bash scripts run on Windows from Git Bash, with MSVC as the host
+compiler (`x86_64-pc-windows-msvc`). Prerequisites:
+
+- Visual Studio 2022 or its Build Tools, with "Desktop development with C++"
+  and a Windows 11 SDK (CMake and Ninja come with it);
+- Git for Windows ≥ 2.40 (bash, coreutils, `cygpath`, `sha256sum`, `xz`, `curl`);
+- Python ≥ 3.11 from python.org (not the Microsoft Store alias, not MSYS);
+- 7-Zip (`7z.exe` on `PATH`), rustup with a current stable toolchain;
+- optional: LLVM for Windows (`clang-cl`, `lld-link`) and `sccache`;
+- long paths enabled
+  (`HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled = 1`),
+  about 80 GB free, ideally a short work root excluded from Defender.
+
+Enter the build shell with `scripts\win-shell.cmd` (from `cmd.exe` or
+PowerShell): it loads the MSVC environment and starts Git Bash in the
+repository; the scripts refuse to run without it. Then the same commands as on
+Linux:
+
+```sh
+export WORK=E:/rms/work CACHE=E:/rms/cache     # optional: a short work root
+scripts/fetch.sh llvm && scripts/apply.sh llvm base-stable
+scripts/fetch.sh rust && scripts/apply.sh rust base-stable
+STAGE=1 scripts/build-rust.sh
+scripts/test.sh
+STAGE=1 scripts/dist.sh                        # rust-mos-stable-x86_64-pc-windows-msvc.tar.xz
+```
+
+LLVM is built with static libraries and the static CRT, as Rust's own
+bootstrap does for MSVC. `scripts/test.sh` sets the `CARGO_TARGET_*_LINKER`
+variables to the SDK's `.bat` drivers itself.
 
 ## Licence
 

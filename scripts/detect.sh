@@ -14,7 +14,7 @@
 # needs a Rust sync, not about llvm-mos. watch.yml's daily cron runs the
 # full check.
 . "$(dirname "$0")/lib.sh"
-need git python3
+need_python; need git
 
 rust_only=0
 [ "${1:-}" = --rust-only ] && rust_only=1

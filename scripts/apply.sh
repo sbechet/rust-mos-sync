@@ -19,7 +19,8 @@ esac
 
 git -C "$dir" am --abort >/dev/null 2>&1 || true
 git -C "$dir" checkout -q --force -B mos "$base"
-git -C "$dir" clean -qfdx -e /build
+# MSYS would rewrite /build (a native git argument) to C:/Program Files/Git/build.
+MSYS_NO_PATHCONV=1 git -C "$dir" clean -qfdx -e /build
 
 if [ "$component" = llvm ]; then
     series_dir=$(llvm_series_dir "${base#base-}")

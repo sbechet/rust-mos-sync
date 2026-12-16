@@ -10,6 +10,11 @@
 # LLVM reuses build.yml's llvm-cache release the same way build.yml's own
 # llvm job does: on the common case (this channel's sync-rust.yml run just
 # built and cached the same key) this build is a download, not a rebuild.
+#
+# llvm and rust run per (channel, host): x86_64-unknown-linux-gnu on Ubuntu,
+# x86_64-pc-windows-msvc on Windows (Git Bash + MSVC). sync-rust.yml builds
+# Linux only, so the Windows LLVM is usually built here, unless build.yml
+# already cached its key. The docker job packages the Linux toolchain only.
 name: release
 
 on:
@@ -94,16 +99,29 @@ jobs:
           echo "releasing: $json"
 
   llvm:
+    name: llvm (${{ matrix.channel }}, ${{ matrix.host }})
     needs: detect
     if: needs.detect.outputs.channels != '[]'
     strategy:
       matrix:
         channel: ${{ fromJson(needs.detect.outputs.channels) }}
+        host: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
+        include:
+          - host: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - host: x86_64-pc-windows-msvc
+            os: windows-2025
       fail-fast: false
-    runs-on: ubuntu-24.04
+    # Windows legs go to the self-hosted runner (docs/windows-runner.md) when
+    # the repository variable WINDOWS_RUNNER holds its labels as JSON - never
+    # for pull requests, so fork code does not run on that machine.
+    runs-on: ${{ matrix.os == 'windows-2025' && github.event_name != 'pull_request' && vars.WINDOWS_RUNNER && fromJSON(vars.WINDOWS_RUNNER) || matrix.os }}
     timeout-minutes: 350
-    outputs:
-      key: ${{ steps.key.outputs.key }}
+    # Git Bash on Windows. On Linux `bash` only adds --noprofile --norc and
+    # pipefail to the default `bash -e`; no step here depends on either.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
 
@@ -113,34 +131,103 @@ jobs:
           git fetch -q --depth=1 origin "${{ needs.detect.outputs.versions_ref }}"
           git checkout FETCH_HEAD -- versions.toml
 
+      # Windows: same setup as build.yml (Python >= 3.11, MSVC environment
+      # through GITHUB_ENV, WORK/CACHE on the drive with the most space).
+      - name: Python (Windows)
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $env:Path = "$(Split-Path $vswhere);$env:Path"   # vcvars64.bat runs vswhere too
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio with the x64 C++ tools" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              # UTF-8 without BOM (Out-File in Windows PowerShell writes one).
+              [IO.File]::AppendAllText($env:GITHUB_ENV, "$($Matches[1])=$($Matches[2])`n")
+            }
+          }
+
+      - name: Work directories (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # MOS_BUILDER_ROOT comes from a self-hosted runner's .env: WORK and
+          # CACHE persist there between runs (docs/windows-runner.md). Else the
+          # drive with the most free space; short paths for the Rust tree.
+          if ($env:MOS_BUILDER_ROOT) {
+            $root = $env:MOS_BUILDER_ROOT -replace '\\', '/'
+          } else {
+            $d = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
+              Sort-Object Free -Descending | Select-Object -First 1
+            $root = "$($d.Name):/rms"
+            Write-Host "drive $($d.Name): ($([math]::Floor($d.Free / 1GB)) GB free)"
+          }
+          Write-Host "WORK and CACHE under $root"
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WORK=$root/work`nCACHE=$root/cache`nSCCACHE_DIR=$env:RUNNER_TEMP\sccache`n")
+
       - name: Cache key
         id: key
         run: |
           key=$(scripts/build-llvm.sh --key "${{ matrix.channel }}")
-          asset="llvm-$key-x86_64-unknown-linux-gnu.tar.xz"
+          asset="llvm-$key-${{ matrix.host }}.tar.xz"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
-          if curl -sfIL -o /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/download/llvm-cache/$asset"; then
-            echo "cached=true" >> "$GITHUB_OUTPUT"; echo "LLVM $key already in llvm-cache"
-          else
-            echo "cached=false" >> "$GITHUB_OUTPUT"; echo "LLVM $key must be built"
-          fi
+          # Every llvm-cache build-llvm.sh downloads from (lib.sh: in a fork,
+          # its own and then upstream's), so a fork does not rebuild an LLVM
+          # upstream already has.
+          cached=false
+          for url in $(. scripts/lib.sh && echo "$LLVM_CACHE_URL"); do
+            if curl -sfIL -o /dev/null "$url/$asset"; then cached=true; echo "LLVM $key already in $url"; break; fi
+          done
+          echo "cached=$cached" >> "$GITHUB_OUTPUT"
+          [ "$cached" = true ] || echo "LLVM $key must be built"
 
       - name: Free disk space
-        if: steps.key.outputs.cached != 'true'
+        if: steps.key.outputs.cached != 'true' && runner.os == 'Linux'
         run: .github/free-disk.sh
 
       - name: Install build tools
-        if: steps.key.outputs.cached != 'true'
+        if: steps.key.outputs.cached != 'true' && runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq ninja-build lld ccache
 
       - name: Restore ccache
-        if: steps.key.outputs.cached != 'true'
+        if: steps.key.outputs.cached != 'true' && runner.os == 'Linux'
         uses: actions/cache/restore@v5
         with:
           path: ~/.cache/ccache
           key: ccache-llvm-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-llvm-
+
+      - name: Install sccache (Windows)
+        if: steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        env:
+          SCCACHE_VERSION: v0.21.0
+          SCCACHE_SHA256: 70c0123db19dca4599c572908846b974c4e1a24525e34a311ce2c6476504ca22
+        run: |
+          cd "$(cygpath -u "$RUNNER_TEMP")"
+          f="sccache-$SCCACHE_VERSION-x86_64-pc-windows-msvc"
+          curl -sSfL --retry 3 -o "$f.tar.gz" \
+            "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/$f.tar.gz"
+          echo "$SCCACHE_SHA256  $f.tar.gz" | sha256sum -c -
+          tar -xzf "$f.tar.gz"
+          cygpath -w "$PWD/$f" >> "$GITHUB_PATH"
+
+      - name: Restore sccache (Windows)
+        if: steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-llvm-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sccache-llvm-windows-
 
       - name: Fetch and patch LLVM
         if: steps.key.outputs.cached != 'true'
@@ -155,14 +242,28 @@ jobs:
           LLVM_KEEP_GOING: "1"
           LINK_JOBS: "2"
           CCACHE_MAXSIZE: 3G
+          SCCACHE_CACHE_SIZE: 3G
         run: scripts/build-llvm.sh "${{ matrix.channel }}"
 
       - name: Save ccache
-        if: always() && steps.key.outputs.cached != 'true'
+        if: always() && steps.key.outputs.cached != 'true' && runner.os == 'Linux'
         uses: actions/cache/save@v5
         with:
           path: ~/.cache/ccache
           key: ccache-llvm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Stop sccache (Windows)
+        if: always() && steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Save sccache (Windows)
+        if: always() && steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-llvm-windows-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Test tier 1 (llvm-lit MOS)
         if: steps.key.outputs.cached != 'true'
@@ -178,38 +279,61 @@ jobs:
           gh release view llvm-cache >/dev/null 2>&1 || gh release create llvm-cache \
             --prerelease --title "LLVM build cache" \
             --notes "Patched LLVM installs keyed by scripts/build-llvm.sh --key. Not for end users."
-          gh release upload llvm-cache "work/${{ steps.key.outputs.asset }}" --clobber
+          gh release upload llvm-cache "${WORK:-work}/${{ steps.key.outputs.asset }}" --clobber
 
       - name: Hand LLVM to the rust job
         if: steps.key.outputs.cached != 'true'
         uses: actions/upload-artifact@v5
         with:
-          name: llvm-${{ matrix.channel }}
-          path: work/${{ steps.key.outputs.asset }}
+          name: llvm-${{ matrix.channel }}-${{ matrix.host }}
+          path: ${{ env.WORK || 'work' }}/${{ steps.key.outputs.asset }}
           compression-level: 0
           retention-days: 3
 
       - name: Errors as annotations
         if: failure()
-        run: .github/annotate-errors.sh work/llvm-cmake.log work/llvm-build.log work/test-report.txt
+        run: |
+          w="${WORK:-work}"
+          .github/annotate-errors.sh "$w/llvm-cmake.log" "$w/llvm-build.log" "$w/test-report.txt"
 
       - name: Logs
         if: failure()
         uses: actions/upload-artifact@v5
         with:
-          name: release-llvm-logs-${{ matrix.channel }}
+          name: release-llvm-logs-${{ matrix.channel }}-${{ matrix.host }}
           path: |
-            work/*.log
-            work/test-report.txt
+            ${{ env.WORK || 'work' }}/*.log
+            ${{ env.WORK || 'work' }}/test-report.txt
 
+  # Each (channel, host) leg publishes its own assets into the channel's
+  # release: install-<channel>.sh + the Linux tarball, or install-<channel>.ps1
+  # + the Windows tarball. Whichever leg comes first creates the release;
+  # the Linux leg owns its title and notes.
   rust:
+    name: rust (${{ matrix.channel }}, ${{ matrix.host }})
     needs: [detect, llvm]
+    # `needs` waits for the whole llvm matrix: without !cancelled(), one failed
+    # llvm leg would skip every rust leg. A leg whose LLVM failed stops early
+    # in build-rust.sh (nothing to download, no LLVM source tree).
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.channels != '[]' }}
     strategy:
       matrix:
         channel: ${{ fromJson(needs.detect.outputs.channels) }}
+        host: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
+        include:
+          - host: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - host: x86_64-pc-windows-msvc
+            os: windows-2025
       fail-fast: false
-    runs-on: ubuntu-24.04
+    # Windows legs go to the self-hosted runner (docs/windows-runner.md) when
+    # the repository variable WINDOWS_RUNNER holds its labels as JSON - never
+    # for pull requests, so fork code does not run on that machine.
+    runs-on: ${{ matrix.os == 'windows-2025' && github.event_name != 'pull_request' && vars.WINDOWS_RUNNER && fromJSON(vars.WINDOWS_RUNNER) || matrix.os }}
     timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
 
@@ -219,27 +343,82 @@ jobs:
           git fetch -q --depth=1 origin "${{ needs.detect.outputs.versions_ref }}"
           git checkout FETCH_HEAD -- versions.toml
 
+      - name: Python (Windows)
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $env:Path = "$(Split-Path $vswhere);$env:Path"   # vcvars64.bat runs vswhere too
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio with the x64 C++ tools" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              # UTF-8 without BOM (Out-File in Windows PowerShell writes one).
+              [IO.File]::AppendAllText($env:GITHUB_ENV, "$($Matches[1])=$($Matches[2])`n")
+            }
+          }
+
+      - name: Work directories (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # MOS_BUILDER_ROOT comes from a self-hosted runner's .env: WORK and
+          # CACHE persist there between runs (docs/windows-runner.md). Else the
+          # drive with the most free space; short paths for the Rust tree.
+          if ($env:MOS_BUILDER_ROOT) {
+            $root = $env:MOS_BUILDER_ROOT -replace '\\', '/'
+          } else {
+            $d = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
+              Sort-Object Free -Descending | Select-Object -First 1
+            $root = "$($d.Name):/rms"
+            Write-Host "drive $($d.Name): ($([math]::Floor($d.Free / 1GB)) GB free)"
+          }
+          Write-Host "WORK and CACHE under $root"
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WORK=$root/work`nCACHE=$root/cache`n")
+
       - name: Free disk space
+        if: runner.os == 'Linux'
         run: .github/free-disk.sh
 
       - name: Install build tools
+        if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq ninja-build pkg-config libssl-dev
 
       - name: LLVM from this run
         uses: actions/download-artifact@v6
         continue-on-error: true
         with:
-          name: llvm-${{ matrix.channel }}
+          name: llvm-${{ matrix.channel }}-${{ matrix.host }}
           path: llvm-dl
 
       - name: Point build-llvm.sh at the LLVM of this run, if downloaded
         run: |
-          [ -d llvm-dl ] && echo "LLVM_CACHE_URL=file://$GITHUB_WORKSPACE/llvm-dl" >> "$GITHUB_ENV" || true
+          dl="$GITHUB_WORKSPACE/llvm-dl"
+          if [ "$RUNNER_OS" = Windows ]; then dl="/$(cygpath -m "$dl")"; fi   # file:///D:/...
+          [ -d llvm-dl ] && echo "LLVM_CACHE_URL=file://$dl" >> "$GITHUB_ENV" || true
 
       - name: Fetch and patch Rust
         run: |
           scripts/fetch.sh rust "${{ matrix.channel }}"
           scripts/apply.sh rust "base-${{ matrix.channel }}"
+
+      # The self-hosted runner keeps WORK between runs: a release starts from
+      # a fresh Rust build tree (build/cache, the stage0 downloads, stays).
+      # rm -rf removes the tree's junctions into the source, not their targets.
+      - name: Fresh Rust build tree (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          . scripts/lib.sh
+          [ ! -d "$WORK/rust/build" ] ||
+            find "$WORK/rust/build" -mindepth 1 -maxdepth 1 ! -name cache -exec rm -rf {} +
 
       - name: Build rustc and the MOS libraries
         run: scripts/build-rust.sh "${{ matrix.channel }}"
@@ -249,7 +428,9 @@ jobs:
 
       - name: Errors as annotations
         if: failure()
-        run: .github/annotate-errors.sh work/rust-build.log work/test-programs.log work/smoke.log work/test-report.txt
+        run: |
+          w="${WORK:-work}"
+          .github/annotate-errors.sh "$w/rust-build.log" "$w/test-programs.log" "$w/smoke.log" "$w/test-report.txt"
 
       - name: Package toolchain
         run: scripts/dist.sh "${{ matrix.channel }}"
@@ -268,61 +449,84 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
+      # The installers download from the repository that publishes them (a
+      # fork's release installs the fork's toolchain).
       - name: Render install.sh
+        if: runner.os == 'Linux'
         run: |
           . scripts/lib.sh
           sed -e "s/@SDK_RELEASE@/$(ver_get llvm_mos_sdk.release)/" \
               -e "s/@SDK_SHA256@/$(ver_get llvm_mos_sdk.sha256)/" \
               -e "s/@RELEASE_TAG@/${{ steps.tag.outputs.tag }}/" \
+              -e "s|^repo=\"sbechet/rust-mos-sync\"\$|repo=\"$GITHUB_REPOSITORY\"|" \
               config/install.sh.in > "work/install-${{ matrix.channel }}.sh"
           chmod +x "work/install-${{ matrix.channel }}.sh"
 
+      - name: Render install.ps1
+        if: runner.os == 'Windows'
+        run: |
+          . scripts/lib.sh
+          sed -e "s/@SDK_RELEASE@/$(ver_get llvm_mos_sdk.release)/" \
+              -e "s/@SDK_SHA256_WINDOWS@/$(ver_get llvm_mos_sdk.sha256_windows)/" \
+              -e "s/@RELEASE_TAG@/${{ steps.tag.outputs.tag }}/" \
+              -e "s|\$repo = 'sbechet/rust-mos-sync'|\$repo = '$GITHUB_REPOSITORY'|" \
+              config/install.ps1.in > "$WORK/install-${{ matrix.channel }}.ps1"
+
       - name: Checksum
         run: |
-          asset=$(ls work/rust-mos-${{ matrix.channel }}-*.tar.xz)
-          # Hash the bare file name (no work/ prefix): that is what a user
-          # downloads and checks.
-          (cd work && sha256sum "$(basename "$asset")" > "$(basename "$asset").sha256")
+          . scripts/lib.sh
+          asset=$(ls "$WORK"/rust-mos-${{ matrix.channel }}-*.tar.xz)
+          # Hash the bare file name (no directory): that is what a user
+          # downloads and checks. --text: no `*` binary marker on Windows
+          # (GNU sha256sum on Linux writes the same either way).
+          (cd "$WORK" && sha256sum --text "$(basename "$asset")" > "$(basename "$asset").sha256")
 
       - name: Publish the release
         run: |
           . scripts/lib.sh
-          asset=$(ls work/rust-mos-${{ matrix.channel }}-*.tar.xz)
+          ch="${{ matrix.channel }}"
+          asset=$(ls "$WORK"/rust-mos-$ch-*.tar.xz)
+          if [ "$RUNNER_OS" = Windows ]; then installer="$WORK/install-$ch.ps1"; else installer="$WORK/install-$ch.sh"; fi
           tag="${{ steps.tag.outputs.tag }}"
-          rust=$(ver_get "rust.${{ matrix.channel }}.tag")
-          branch=$(ver_get "rust.${{ matrix.channel }}.llvm_branch")
-          if [ "${{ matrix.channel }}" = stable ]; then
+          rust=$(ver_get "rust.$ch.tag")
+          branch=$(ver_get "rust.$ch.llvm_branch")
+          if [ "$ch" = stable ]; then
             title="rust-mos stable - Rust $rust ($tag)"
           else
             title="rust-mos beta - Rust $rust (rolling preview, replaced on every beta sync)"
           fi
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
           {
-            echo "MOS 6502 Rust toolchain, **${{ matrix.channel }}** channel: Rust \`$rust\`, LLVM $(llvm_version_of_branch "$branch") (\`$branch\`), llvm-mos SDK \`$(ver_get llvm_mos_sdk.release)\`."
+            echo "MOS 6502 Rust toolchain, **$ch** channel: Rust \`$rust\`, LLVM $(llvm_version_of_branch "$branch") (\`$branch\`), llvm-mos SDK \`$(ver_get llvm_mos_sdk.release)\`."
             echo
-            echo "Install: \`curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/install-${{ matrix.channel }}.sh | sh\`, or use the Docker image (see the README for its tags)."
+            echo "Install: \`curl -fsSL $base/install-$ch.sh | sh\`, or use the Docker image (see the README for its tags)."
             echo
-            echo "### Test report"
-            echo '```'; cat work/test-report.txt; echo '```'
-          } > work/release-notes.md
+            echo "Install on Windows (PowerShell): \`irm $base/install-$ch.ps1 | iex\`."
+            echo
+            echo "### Test report (${{ matrix.host }})"
+            echo '```'; cat "$WORK/test-report.txt"; echo '```'
+          } > "$WORK/release-notes.md"
           # Re-publishing an old release must not become GitHub's "latest".
           latest=()
           if [ "${{ needs.detect.outputs.historic }}" = true ]; then latest=(--latest=false); fi
-          # Asset filenames are downloaded by exact name (install.sh.in / the
-          # README both reference install-<channel>.sh), so no #label here -
-          # a gh release upload label only changes the display name, not the
-          # download URL.
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" \
-              "$asset" "$asset.sha256" "work/install-${{ matrix.channel }}.sh" --clobber
-            gh release edit "$tag" --title "$title" --notes-file work/release-notes.md "${latest[@]}"
-          else
-            flags=(--title "$title" --notes-file work/release-notes.md "${latest[@]}")
-            if [ "${{ steps.tag.outputs.prerelease }}" = true ]; then flags+=(--prerelease); fi
-            gh release create "$tag" \
-              "$asset" "$asset.sha256" "work/install-${{ matrix.channel }}.sh" "${flags[@]}"
+          # Asset filenames are downloaded by exact name (install.sh.in,
+          # install.ps1.in and the README reference install-<channel>.sh/.ps1),
+          # so no #label here - a gh release upload label only changes the
+          # display name, not the download URL.
+          files=("$asset" "$asset.sha256" "$installer")
+          flags=(--title "$title" --notes-file "$WORK/release-notes.md" "${latest[@]}")
+          if [ "${{ steps.tag.outputs.prerelease }}" = true ]; then flags+=(--prerelease); fi
+          # The other host's leg may have created the release already, or may
+          # create it between the view and the create here.
+          if gh release view "$tag" >/dev/null 2>&1 || ! gh release create "$tag" "${files[@]}" "${flags[@]}"; then
+            gh release upload "$tag" "${files[@]}" --clobber
+            if [ "$RUNNER_OS" = Linux ]; then
+              gh release edit "$tag" --title "$title" --notes-file "$WORK/release-notes.md" "${latest[@]}"
+            fi
           fi
 
       - name: Upload toolchain for the docker job
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v5
         with:
           name: toolchain-${{ matrix.channel }}-x86_64-unknown-linux-gnu
@@ -330,8 +534,10 @@ jobs:
           compression-level: 0
           retention-days: 3
 
+      # github.sh is Linux-only: failed Windows legs are reported by the
+      # report-windows job below, on Linux.
       - name: Report failure
-        if: failure()
+        if: failure() && runner.os == 'Linux'
         run: |
           echo "Release build failed for ${{ matrix.channel }}." > /tmp/body.md
           echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> /tmp/body.md
@@ -342,15 +548,43 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v5
         with:
-          name: release-rust-logs-${{ matrix.channel }}
+          name: release-rust-logs-${{ matrix.channel }}-${{ matrix.host }}
           path: |
-            work/*.log
-            work/test-report.txt
-            work/size-current.json
-            work/rust/bootstrap.toml
+            ${{ env.WORK || 'work' }}/*.log
+            ${{ env.WORK || 'work' }}/test-report.txt
+            ${{ env.WORK || 'work' }}/size-current.json
+            ${{ env.WORK || 'work' }}/rust/bootstrap.toml
+
+  # Opens/updates the channel's release-failure issue (PLAN.md §10: one issue
+  # per channel) for every failed Windows rust leg; the Linux legs report
+  # themselves.
+  report-windows:
+    needs: [detect, rust]
+    if: failure() && needs.detect.outputs.channels != '[]'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Report failed Windows builds
+        run: |
+          gh run view "$GITHUB_RUN_ID" --json jobs \
+              -q '.jobs[] | select(.conclusion == "failure") | .name' |
+          sed -n 's/^rust (\([a-z]*\), x86_64-pc-windows-msvc)$/\1/p' | sort -u |
+          while read -r ch; do
+            {
+              echo "Release build failed for $ch on x86_64-pc-windows-msvc."
+              echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            } > /tmp/body.md
+            scripts/github.sh issue-open "release-failure-$ch" \
+              "release.yml: build failed for $ch" /tmp/body.md
+          done
 
   docker:
     needs: [detect, rust]
+    # !cancelled(): a failed Windows leg must not hold back the Linux image;
+    # a channel whose Linux leg failed has no toolchain artifact, so its
+    # docker-image.yml run stops at the download, before pushing anything.
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.channels != '[]' }}
     strategy:
       matrix:
         channel: ${{ fromJson(needs.detect.outputs.channels) }}

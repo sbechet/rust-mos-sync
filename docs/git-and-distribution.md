@@ -93,6 +93,9 @@ or `gh release upload beta --clobber` for the rolling beta pre-release:
 rust-mos-stable-x86_64-unknown-linux-gnu.tar.xz
 rust-mos-stable-x86_64-unknown-linux-gnu.tar.xz.sha256
 install-stable.sh
+rust-mos-stable-x86_64-pc-windows-msvc.tar.xz
+rust-mos-stable-x86_64-pc-windows-msvc.tar.xz.sha256
+install-stable.ps1
 ```
 
 (`release.json` with repo commit/rust tag/llvm commit/patch hashes/SDK
@@ -116,9 +119,20 @@ later.)
      is on `PATH` - otherwise just prints where the toolchain landed;
   5. print the `PATH` addition for the SDK `bin/`.
   Usage: `cargo +mos-stable build --release --target mos-c64-none`.
+- `install-<channel>.ps1`, rendered from `config/install.ps1.in` (same
+  placeholders plus `@SDK_SHA256_WINDOWS@`), does the same on Windows:
+  verifies with `Get-FileHash`, unpacks with Windows' `tar.exe` (fallback
+  `7z.exe`) under `%LOCALAPPDATA%\rust-mos\<tag>-x86_64-pc-windows-msvc` and
+  `sdk-<release>` (`llvm-mos-windows.7z`), links the toolchain into rustup, and
+  writes `mos-env.ps1`/`mos-env.cmd` that set `CARGO_TARGET_*_LINKER` for every
+  MOS target (the Windows SDK's platform drivers are `.bat` files rustc does
+  not find by the bare name in the target specs). It edits neither `PATH` nor
+  `~/.cargo/config.toml`.
 - MOS targets ship only `core`, `alloc` and `compiler_builtins` (PLAN.md §3.2).
-- Only `x86_64-unknown-linux-gnu` so far, matching everything else built and
-  tested this session. Later (Phase 7): additional hosts, rustup channel
+- Hosts: `x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc` (built
+  and tested locally 2026-12-16; `build.yml`/`release.yml` build it on
+  `windows-2025` next to Linux). Later
+  (Phase 7): further hosts, rustup channel
   manifests served from the releases so that
   `RUSTUP_DIST_SERVER=… rustup toolchain install` works directly.
 

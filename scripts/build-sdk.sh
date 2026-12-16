@@ -12,24 +12,28 @@
 need curl tar sha256sum
 
 release=$(ver_get llvm_mos_sdk.release)
-sha=$(ver_get llvm_mos_sdk.sha256)
 [ -n "$release" ] || die "llvm_mos_sdk.release is not set in versions.toml"
 
+# The Windows asset is a 7z archive with its own hash (sha256_windows); the
+# other hosts share the tarball layout and llvm_mos_sdk.sha256.
+sha_key=sha256
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) asset=llvm-mos-linux.tar.xz ;;
     Linux-aarch64) asset=llvm-mos-linux-arm64.tar.xz ;;
     Darwin-arm64) asset=llvm-mos-macos.tar.xz ;;
+    MINGW*-x86_64|MSYS*-x86_64) asset=llvm-mos-windows.7z; sha_key=sha256_windows ;;
     *) die "no prebuilt llvm-mos SDK for $(uname -s)-$(uname -m)" ;;
 esac
+sha=$(ver_get "llvm_mos_sdk.$sha_key")
 
 dest="$CACHE/sdk/$release"
-if [ -x "$dest/llvm-mos/bin/mos-sim" ]; then
+if [ -x "$dest/llvm-mos/bin/mos-sim$EXE" ]; then
     log "SDK $release already installed"
     echo "$dest/llvm-mos"
     exit 0
 fi
 
-tarball="$CACHE/sdk/${asset%.tar.xz}-$release.tar.xz"
+tarball="$CACHE/sdk/${asset%%.*}-$release.${asset#*.}"
 mkdir -p "$CACHE/sdk"
 if [ ! -f "$tarball" ]; then
     log "downloading llvm-mos SDK $release ($asset)"
@@ -40,13 +44,23 @@ fi
 if [ -n "$sha" ]; then
     echo "$sha  $tarball" | sha256sum -c --quiet - || die "SDK checksum mismatch for $tarball"
 else
-    warn "llvm_mos_sdk.sha256 unset; got $(sha256sum "$tarball" | cut -d' ' -f1)"
+    warn "llvm_mos_sdk.$sha_key unset; got $(sha256sum "$tarball" | cut -d' ' -f1)"
 fi
 
 rm -rf "$dest.tmp"
 mkdir -p "$dest.tmp"
-tar -xJf "$tarball" -C "$dest.tmp"
-[ -x "$dest.tmp/llvm-mos/bin/mos-sim" ] || die "unexpected SDK layout in $asset"
+case "$asset" in
+    *.7z)
+        if command -v 7z >/dev/null; then
+            7z x -y -bd -o"$dest.tmp" "$tarball" >/dev/null || die "7z could not extract $tarball"
+        else
+            # Windows' own bsdtar reads 7z too.
+            "$(unix_path "$SYSTEMROOT")/System32/tar.exe" -xf "$tarball" -C "$dest.tmp" \
+                || die "neither 7z nor $SYSTEMROOT\\System32\\tar.exe could extract $tarball"
+        fi ;;
+    *) tar -xJf "$tarball" -C "$dest.tmp" ;;
+esac
+[ -x "$dest.tmp/llvm-mos/bin/mos-sim$EXE" ] || die "unexpected SDK layout in $asset"
 rm -rf "$dest"
 mv "$dest.tmp" "$dest"
 log "SDK $release installed in $dest/llvm-mos"

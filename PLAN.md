@@ -101,6 +101,9 @@ last_synced = "<sha>"         # last llvm-mos commit whose MOS-only changes were
 deferred = ["<sha>", ...]     # MOS commits that failed to apply; retried at next LLVM bump
 
 [llvm_mos_sdk]
+release = "vNN.N.N"           # prebuilt SDK release used for linking and mos-sim
+sha256 = "<sha256>"           # of llvm-mos-linux.tar.xz
+sha256_windows = "<sha256>"   # of llvm-mos-windows.7z (x86_64-pc-windows-msvc hosts)
 commit = "<sha>"
 
 [release]
@@ -122,7 +125,7 @@ Specifics:
 
 - `fetch.sh <component>`: shallow where possible; never re-clone LLVM if `work/` already has the objects.
 - `apply.sh <llvm|rust> <base-ref>`: creates a fresh branch from `<base-ref>` and runs `git am -3`. On conflict, leaves the tree in the conflicted state and exits `2`.
-- `build-llvm.sh`: computes the cache key, restores from cache if present, otherwise builds with `LLVM_TARGETS_TO_BUILD="MOS;X86"` (add `AArch64` on arm64 hosts), `LLVM_ENABLE_PROJECTS="clang;lld"`, `LLVM_BUILD_LLVM_DYLIB=ON`, `LLVM_LINK_LLVM_DYLIB=ON`, utils installed, then stores in cache.
+- `build-llvm.sh`: computes the cache key, restores from cache if present, otherwise builds with `LLVM_TARGETS_TO_BUILD="MOS;X86"` (add `AArch64` on arm64 hosts), `LLVM_ENABLE_PROJECTS="clang;lld"`, `LLVM_BUILD_LLVM_DYLIB=ON`, `LLVM_LINK_LLVM_DYLIB=ON`, utils installed, then stores in cache. On Windows (MSVC) it builds static LLVM libraries with the static CRT and no zlib instead, as Rust's own bootstrap does there (the dylib build is not supported with MSVC and rustc is always `+crt-static` on `*-pc-windows-msvc`); the static install is still relocatable.
 - `build-rust.sh`: renders `bootstrap.toml` from the template pointing `llvm-config` at the cached LLVM, sets `rust.description = "mos"` (or equivalent) and builds rustc, cargo and the host `rust-std` component, plus the MOS `rust-std` components (`core`, `alloc`, `compiler_builtins` only).
 - `test.sh`: runs the test tiers of §9; writes a JUnit-style or plain summary to `work/test-report.txt`.
 - `regen-patches.sh <llvm|rust>`: regenerates the series with `git format-patch --no-numbered --zero-commit --no-signature` so diffs between regenerations stay minimal.
@@ -166,9 +169,9 @@ Workflow files live in `.github/workflows/`. Prefer plain `run:` steps over thir
 
 Triggered on merge to `main` when `versions.toml` changed.
 
-1. `dist.sh`: `x.py dist` for each host (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` if a macOS runner is available).
+1. `dist.sh`: `x.py dist` for each host (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` if a macOS runner is available, `x86_64-pc-windows-msvc`).
 2. Version string: `<rust-version>-mos.<N>`.
-3. Publish as a GitHub release (`gh release create`) plus checksums. Provide `install.sh` that unpacks and runs `rustup toolchain link mos-stable <path>` (and `mos-beta`).
+3. Publish as a GitHub release (`gh release create`) plus checksums. Provide `install.sh` that unpacks and runs `rustup toolchain link mos-stable <path>` (and `mos-beta`), and `install-<channel>.ps1` (from `config/install.ps1.in`) for Windows hosts.
 4. Build and push the Docker image (`docker/`, toolchain + llvm-mos SDK, ready for `cargo build --target mos-c64-none`) to `ghcr.io`, tagged `<rust-version>-mos.<N>` and `stable`/`beta`.
 5. Later phase: generate rustup channel manifests to support `RUSTUP_DIST_SERVER`.
 
@@ -206,7 +209,7 @@ A richer test suite is what makes auto-merge safe; grow `tests/programs/` over t
 
 ## 11. Infrastructure
 
-- GitHub-hosted runners (free for public repositories) are the default: `ubuntu-24.04` for x86_64 Linux, `ubuntu-24.04-arm` for aarch64 Linux, `macos-14` for aarch64 macOS. Free disk space first (remove preinstalled SDKs) and respect the 6 h job limit.
+- GitHub-hosted runners (free for public repositories) are the default: `ubuntu-24.04` for x86_64 Linux, `ubuntu-24.04-arm` for aarch64 Linux, `macos-14` for aarch64 macOS, `windows-2025` for x86_64 Windows (MSVC; the same bash scripts run from Git Bash after `vcvars64.bat`, `sccache` instead of `ccache`). Free disk space first (remove preinstalled SDKs) and respect the 6 h job limit.
 - A self-hosted runner with label `mos-builder` is optional (e.g. the maintainer's machine); workflows must work on both.
 - LLVM installs are cached by key (§3.4) as assets of a dedicated release `llvm-cache` of this repository (durable, plain HTTPS download); the GitHub Actions cache is only a short-lived speed-up on top. `sccache` for rustc where useful.
 - Upstream sources are fetched with plain `git`; the GitHub API (through `gh`) is used only for this repository (PRs, issues, releases).
@@ -367,6 +370,7 @@ Headless invocation, guardrails, prompts in `ci/claude/`, reports in PRs. Test i
 
 **Phase 7 — Distribution polish.** Done so far: readable image tags and labels, pinned installers, historic re-publish. Open:
 Beta→stable promotion, rustup manifests, additional hosts.
+*Additional hosts, 2026-12-16:* `x86_64-pc-windows-msvc` builds locally with the same scripts: Git Bash entered through `scripts/win-shell.cmd` (MSVC environment), mixed-form `E:/...` paths throughout, static LLVM + static CRT, the Windows llvm-mos SDK (`llvm-mos-windows.7z`, `llvm_mos_sdk.sha256_windows`) whose platform drivers are `.bat` files, so `CARGO_TARGET_*_LINKER` must point at them (`scripts/lib.sh` `mos_linker_env`, the `mos-env.ps1`/`.cmd` written by `config/install.ps1.in`). CI: `build.yml` and `release.yml` run their `llvm` and `rust` jobs as a matrix over the host, with a `windows-2025` leg next to `ubuntu-24.04` (`actions/setup-python`, vcvars64 through `GITHUB_ENV`, `WORK`/`CACHE` on the emptiest drive, pinned `sccache` for LLVM); each leg publishes its own tarball, `.sha256` and installer (`install-<channel>.sh` or `.ps1`) into the channel's release, and a failed Windows leg reports into the same `release-failure-<channel>` issue from a Linux job (`github.sh` stays Linux-only). With the repository variable `WINDOWS_RUNNER` set, the Windows legs of pushes, dispatches and releases run on a self-hosted `mos-builder` runner instead, with persistent `WORK`/`CACHE` (`docs/windows-runner.md`); pull requests stay on `windows-2025`. Not yet run on GitHub. The Docker image stays Linux-only.
 
 ## 13. Conventions for Claude Code
 

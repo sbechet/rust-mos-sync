@@ -12,7 +12,7 @@
 #   STAGE        default 2 (what x.py dist ships); 1 halves the build time
 #                for local iteration.
 . "$(dirname "$0")/lib.sh"
-need python3
+need_python
 
 channel="${1:-stable}"
 src="$WORK/rust"
@@ -34,30 +34,45 @@ log "MOS targets: $MOS_TARGETS"
 rustc_channel=$channel
 [ "$channel" = beta ] && rustc_channel=beta
 
-python3 - "$ROOT/config/bootstrap.toml.in" "$src/bootstrap.toml" \
-    "$host" "$rustc_channel" "$llvm/bin/llvm-config" "$sdk" "$JOBS" $MOS_TARGETS <<'PY'
+# Windows: the SDK tools get .exe and each MOS target its real linker driver
+# (the platform drivers are .bat files there), passed as <target>=<driver>.
+# Every path is in mixed form (E:/...), as lib.sh hands them out.
+target_args=()
+for t in $MOS_TARGETS; do
+    if [ "$IS_WINDOWS" = 1 ]; then
+        driver=$(mos_driver "$sdk" "$t") || exit "$EXIT_ERROR"
+        target_args+=("$t=$driver")
+    else
+        target_args+=("$t")
+    fi
+done
+"$PYTHON" - "$ROOT/config/bootstrap.toml.in" "$src/bootstrap.toml" \
+    "$host" "$rustc_channel" "$llvm/bin/llvm-config$EXE" "$sdk" "$JOBS" "$EXE" "${target_args[@]}" <<'PY'
 import sys
-tmpl, out, host, channel, llvm_config, sdk, jobs, *targets = sys.argv[1:]
-text = open(tmpl).read()
+tmpl, out, host, channel, llvm_config, sdk, jobs, exe, *target_args = sys.argv[1:]
+targets = [a.partition("=")[0] for a in target_args]
+text = open(tmpl, encoding="utf-8").read()
 for k, v in {"@HOST@": host, "@CHANNEL@": channel, "@LLVM_CONFIG@": llvm_config,
              "@SDK@": sdk, "@JOBS@": jobs,
              "@OMIT_GIT_HASH@": "true" if channel == "beta" else "false",
              "@MOS_TARGETS@": ", ".join(f'"{t}"' for t in targets)}.items():
     text = text.replace(k, v)
-for t in targets:
-    vendor = t.split("-")[1]
-    driver = "mos-clang" if vendor == "unknown" else f"mos-{vendor}-clang"
+for t, _, linker in (a.partition("=") for a in target_args):
+    if not linker:
+        vendor = t.split("-")[1]
+        driver = "mos-clang" if vendor == "unknown" else f"mos-{vendor}-clang"
+        linker = f"{sdk}/bin/{driver}"
     text += (f'\n[target.{t}]\n'
-             f'cc = "{sdk}/bin/mos-clang"\n'
-             f'cxx = "{sdk}/bin/mos-clang++"\n'
-             f'ar = "{sdk}/bin/llvm-ar"\n'
-             f'ranlib = "{sdk}/bin/llvm-ranlib"\n'
-             f'linker = "{sdk}/bin/{driver}"\n'
+             f'cc = "{sdk}/bin/mos-clang{exe}"\n'
+             f'cxx = "{sdk}/bin/mos-clang++{exe}"\n'
+             f'ar = "{sdk}/bin/llvm-ar{exe}"\n'
+             f'ranlib = "{sdk}/bin/llvm-ranlib{exe}"\n'
+             f'linker = "{linker}"\n'
              f'no-std = true\n')
-open(out, "w").write(text)
+open(out, "w", encoding="utf-8", newline="\n").write(text)
 PY
 
-export PATH="$sdk/bin:$PATH"
+export PATH="$(unix_path "$sdk/bin"):$PATH"
 cd "$src"
 # bootstrap's --target takes one comma-separated list, not a repeated flag
 # (clap: "the argument '--target <TARGET>' cannot be used multiple times").
@@ -67,7 +82,7 @@ stage_dir="$src/build/$host/stage$STAGE"
 host_snapshot="$WORK/host-sysroot-snapshot"
 
 log "building rustc + cargo (stage $STAGE) — log: $WORK/rust-build.log"
-./x build --stage "$STAGE" -j "$JOBS" compiler/rustc library/std src/tools/cargo --target "$host" \
+"$PYTHON" x.py build --stage "$STAGE" -j "$JOBS" compiler/rustc library/std src/tools/cargo --target "$host" \
     >"$WORK/rust-build.log" 2>&1 || { tail -60 "$WORK/rust-build.log" >&2; die "rustc build failed"; }
 
 # bootstrap's Sysroot step unconditionally does `rm -rf` on the whole
@@ -78,16 +93,26 @@ log "building rustc + cargo (stage $STAGE) — log: $WORK/rust-build.log"
 # already loaded in memory by the shell that ran them, but libstd-*.rlib and
 # friends vanish from disk). Snapshot the host sysroot now and restore it
 # after the MOS build so the final package has both.
+# copy_sysroot <from> <to>: cp -a, but on Windows without the junctions
+# bootstrap puts in the sysroot (lib.sh win_links), which MSYS would
+# deep-copy; bootstrap recreates them in $stage_dir anyway.
+copy_sysroot() {
+    if [ "$IS_WINDOWS" = 1 ]; then
+        tar -C "$1" --exclude-from=<(win_links "$1") -cf - . | tar -C "$2" -xf -
+    else
+        cp -a "$1/." "$2/"
+    fi
+}
 rm -rf "$host_snapshot"
 mkdir -p "$host_snapshot"
-cp -a "$stage_dir/." "$host_snapshot/"
+copy_sysroot "$stage_dir" "$host_snapshot"
 
 log "building MOS core/alloc: $MOS_TARGETS"
-./x build --stage "$STAGE" -j "$JOBS" library/alloc "${targets_args[@]}" \
+"$PYTHON" x.py build --stage "$STAGE" -j "$JOBS" library/alloc "${targets_args[@]}" \
     >>"$WORK/rust-build.log" 2>&1 || { tail -60 "$WORK/rust-build.log" >&2; die "MOS library build failed"; }
 
 log "restoring the host sysroot snapshot over $stage_dir"
-cp -a "$host_snapshot/." "$stage_dir/"
+copy_sysroot "$host_snapshot" "$stage_dir"
 
 log "toolchain ready in $stage_dir"
 echo "$stage_dir"

@@ -22,16 +22,26 @@ STAGE="${STAGE:-2}"
 stage_dir="$WORK/rust/build/$host/stage$STAGE"
 tools_bin="$WORK/rust/build/$host/stage$STAGE-tools-bin"
 
-[ -x "$stage_dir/bin/rustc" ] || die "$stage_dir/bin/rustc missing; run build-rust.sh first"
+[ -x "$stage_dir/bin/rustc$EXE" ] || die "$stage_dir/bin/rustc$EXE missing; run build-rust.sh first"
 
 # cargo is built into a separate "tools" output directory, not the stage
 # sysroot itself; drop it into bin/ next to rustc for a self-contained tree.
-if [ -x "$tools_bin/cargo" ] && [ ! -e "$stage_dir/bin/cargo" ]; then
-    cp "$tools_bin/cargo" "$stage_dir/bin/cargo"
+if [ -x "$tools_bin/cargo$EXE" ] && [ ! -e "$stage_dir/bin/cargo$EXE" ]; then
+    cp "$tools_bin/cargo$EXE" "$stage_dir/bin/cargo$EXE"
 fi
-[ -x "$stage_dir/bin/cargo" ] || die "cargo missing from $stage_dir/bin and $tools_bin"
+[ -x "$stage_dir/bin/cargo$EXE" ] || die "cargo$EXE missing from $stage_dir/bin and $tools_bin"
 
 out="$WORK/rust-mos-$channel-$host.tar.xz"
-tar -C "$stage_dir" -cJf "$out" .
+# Windows: without bootstrap's junctions to this machine's source tree
+# (lib.sh win_links); extracting them would need symlink privileges. In place
+# of lib/rustlib/src/rust, the library sources themselves (rust-src), which
+# cargo -Z build-std and rust-analyzer read.
+if [ "$IS_WINDOWS" = 1 ]; then
+    [ -f "$WORK/rust/library/core/src/lib.rs" ] || die "$WORK/rust/library missing; run fetch.sh and apply.sh"
+    tar "${TAR_LOCAL[@]}" --exclude-from=<(win_links "$stage_dir") -C "$stage_dir" -cJf "$out" . \
+        --transform 's,^library,lib/rustlib/src/rust/library,' -C "$WORK/rust" library
+else
+    tar -C "$stage_dir" -cJf "$out" .
+fi
 log "toolchain packaged: $out ($(du -h "$out" | cut -f1))"
 echo "$out"

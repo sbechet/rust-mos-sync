@@ -21,6 +21,11 @@ ensure_repo() {
         git init -q "$dir"
         git -C "$dir" config advice.detachedHead false
     fi
+    # Byte-exact LF checkouts whatever the user's global core.autocrlf
+    # (`git am -3` and the LLVM key depend on it), and paths over 260
+    # characters on Windows. No-ops on Linux.
+    git -C "$dir" config core.autocrlf false
+    git -C "$dir" config core.longpaths true
     while [ $# -gt 0 ]; do
         git -C "$dir" remote get-url "$1" >/dev/null 2>&1 || git -C "$dir" remote add "$1" "$2"
         shift 2
