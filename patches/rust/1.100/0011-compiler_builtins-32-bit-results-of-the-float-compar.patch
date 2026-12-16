@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rust-mos-sync <rust-mos-sync@localhost>
+Date: Wed, 16 Dec 2026 20:11:35 +0100
+Subject: [PATCH] compiler_builtins: 32-bit results of the float comparisons on
+ MOS
+
+LLVM-MOS lowers an f32/f64 comparison to a call of __eqsf2, __ltdf2 and
+the like and reads the result as an i32 (MOSLegalizerInfo::legalizeFCmp),
+as the llvm-mos SDK's compiler-rt returns it (CMP_RESULT is `long`, 32
+bits on MOS). compiler_builtins returned an isize, 16 bits on MOS, so the
+caller tested two bytes the function never set: `x == x` could be false,
+even for 0.0, and every float comparison was unreliable.
+---
+ library/compiler-builtins/compiler-builtins/src/float/cmp.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/library/compiler-builtins/compiler-builtins/src/float/cmp.rs b/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
+index a5ce9a2113b4dcf1ae40decf52452d7c2b9446d6..a13db764a1cde4a4b3bc9a29caaf5ead374d273b 100644
+--- a/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
++++ b/library/compiler-builtins/compiler-builtins/src/float/cmp.rs
+@@ -22,6 +22,11 @@
+         // AVR uses a single byte.
+         pub type CmpResult = i8;
+     }
++    target_arch = "mos" => {
++        // LLVM-MOS reads the result as an i32 (MOSLegalizerInfo::legalizeFCmp), as
++        // the llvm-mos SDK's compiler-rt returns it (`long` is 32 bits there).
++        pub type CmpResult = i32;
++    }
+     _ => {
+         // The default is word-sized. In LLVM's compiler-rt, this is done by using `long long` on
+         // LLP64 ABIs and `long` on everything else.

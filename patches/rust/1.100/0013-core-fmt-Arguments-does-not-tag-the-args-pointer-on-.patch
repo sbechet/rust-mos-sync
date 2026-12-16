@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rust-mos-sync <rust-mos-sync@localhost>
+Date: Wed, 16 Dec 2026 21:35:49 +0100
+Subject: [PATCH] core: fmt::Arguments does not tag the args pointer on MOS
+
+LLVM-MOS does not align its stack: the args array of fmt::Arguments can come
+at an odd address there, and was then taken for a static str (the lowest bit
+of the pointer), which printed the template and the memory after it. On MOS
+the second field is a u32 instead: the address of the args array, or for a
+static str 1 << 31 | len. A pointer and a u32 stay a scalar pair, passed in
+registers. rt::Argument keeps its align(2) everywhere else.
+---
+ library/core/src/fmt/mod.rs | 46 +++++++++++++++++++++++++++++++++----
+ library/core/src/fmt/rt.rs  |  4 +++-
+ 2 files changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/library/core/src/fmt/mod.rs b/library/core/src/fmt/mod.rs
+index 55296a62e947a162b6f17719975c3b3b00fb6155..7d9846e4a2b527723b04fc21c40826e8ee24e4d3 100644
+--- a/library/core/src/fmt/mod.rs
++++ b/library/core/src/fmt/mod.rs
+@@ -715,7 +715,16 @@ pub const fn with_options<'b>(&'b mut self, options: FormattingOptions) -> Forma
+ #[derive(Copy, Clone)]
+ pub struct Arguments<'a> {
+     template: NonNull<u8>,
++    #[cfg(not(target_arch = "mos"))]
+     args: NonNull<rt::Argument<'a>>,
++    // MOS: LLVM-MOS does not align its stack, so the `args` array can come at an odd address
++    // there, and the lowest bit of the pointer cannot tell the two representations apart. This
++    // holds the address of the `args` array, or for a static `str` `1 << 31 | len`. A pointer and
++    // a `u32` stay a scalar pair, passed in registers like the two pointers above.
++    #[cfg(target_arch = "mos")]
++    args: u32,
++    #[cfg(target_arch = "mos")]
++    _args: PhantomData<&'a [rt::Argument<'a>]>,
+ }
+ 
+ /// Used by the format_args!() macro to create a fmt::Arguments object.
+@@ -731,7 +740,19 @@ pub unsafe fn new<const N: usize, const M: usize>(
+         args: &'a [rt::Argument<'a>; M],
+     ) -> Arguments<'a> {
+         // SAFETY: Responsibility of the caller.
+-        unsafe { Arguments { template: mem::transmute(template), args: mem::transmute(args) } }
++        #[cfg(not(target_arch = "mos"))]
++        unsafe {
++            Arguments { template: mem::transmute(template), args: mem::transmute(args) }
++        }
++        // SAFETY: Responsibility of the caller.
++        #[cfg(target_arch = "mos")]
++        unsafe {
++            Arguments {
++                template: mem::transmute(template),
++                args: (args as *const rt::Argument<'a>).expose_provenance() as u32,
++                _args: PhantomData,
++            }
++        }
+     }
+ 
+     // Same as `from_str`, but not const.
+@@ -817,7 +838,12 @@ pub const fn from_str(s: &'static str) -> Arguments<'a> {
+         unsafe {
+             Arguments {
+                 template: mem::transmute(s.as_ptr()),
++                #[cfg(not(target_arch = "mos"))]
+                 args: mem::transmute(s.len() << 1 | 1),
++                #[cfg(target_arch = "mos")]
++                args: 1 << 31 | s.len() as u32,
++                #[cfg(target_arch = "mos")]
++                _args: PhantomData,
+             }
+         }
+     }
+@@ -874,13 +900,19 @@ pub const fn as_str(&self) -> Option<&'static str> {
+         // (I.e. only fmt::Arguments::from_str is const, fmt::Arguments::new is not.)
+         //
+         // Outside const eval, transmuting a pointer to a usize is fine.
+-        let bits: usize = unsafe { mem::transmute(self.args) };
+-        if bits & 1 == 1 {
++        #[cfg(not(target_arch = "mos"))]
++        let (is_str, bits) = {
++            let bits: usize = unsafe { mem::transmute(self.args) };
++            (bits & 1 == 1, bits >> 1)
++        };
++        #[cfg(target_arch = "mos")]
++        let (is_str, bits) = (self.args >> 31 != 0, self.args as usize);
++        if is_str {
+             // SAFETY: This fmt::Arguments stores a &'static str. See encoding documentation above.
+             Some(unsafe {
+                 str::from_utf8_unchecked(crate::slice::from_raw_parts(
+                     self.template.as_ptr(),
+-                    bits >> 1,
++                    bits,
+                 ))
+             })
+         } else {
+@@ -1634,7 +1666,13 @@ pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
+     }
+ 
+     let mut template = fmt.template;
++    #[cfg(not(target_arch = "mos"))]
+     let args = fmt.args;
++    // SAFETY: Not a static `str` (above), so this is the address of the `args` array.
++    #[cfg(target_arch = "mos")]
++    let args: NonNull<rt::Argument<'_>> = unsafe {
++        NonNull::new_unchecked(crate::ptr::with_exposed_provenance_mut(fmt.args as usize))
++    };
+ 
+     let mut arg_index = 0;
+ 
+diff --git a/library/core/src/fmt/rt.rs b/library/core/src/fmt/rt.rs
+index 5221783e729012e73a2f38a8d2000b17f04e60f2..effbfdedaed7851b02d54e693c6e9c621d8be06f 100644
+--- a/library/core/src/fmt/rt.rs
++++ b/library/core/src/fmt/rt.rs
+@@ -34,7 +34,9 @@ enum ArgumentType<'a> {
+ ///   precision and width.
+ #[lang = "format_argument"]
+ #[derive(Copy, Clone)]
+-#[repr(align(2))] // To ensure pointers to this struct always have their lowest bit cleared.
++// To ensure pointers to this struct always have their lowest bit cleared. Not on MOS, whose
++// stack is not aligned: `fmt::Arguments` has no use for that bit there.
++#[cfg_attr(not(target_arch = "mos"), repr(align(2)))]
+ pub struct Argument<'a> {
+     ty: ArgumentType<'a>,
+ }

@@ -2,7 +2,7 @@
 # Each member has expected.stdout and expected.exit next to its Cargo.toml.
 [workspace]
 resolver = "3"
-members = ["hello"]
+members = ["hello", "regress"]
 
 [profile.dev]
 panic = "abort"

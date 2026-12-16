@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rust-mos-sync <rust-mos-sync@localhost>
+Date: Wed, 16 Dec 2026 20:11:35 +0100
+Subject: [PATCH] rustc_target: the MOS target feature static-stack
+
+llvm-mos programs that re-enter functions from interrupt handlers build
+with -C target-feature=-static-stack. rustc knew no MOS target feature,
+so it warned that static-stack is unknown and will become an error
+(it still passed it on to LLVM). List it, as a stable feature.
+---
+ compiler/rustc_target/src/target_features.rs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/compiler/rustc_target/src/target_features.rs b/compiler/rustc_target/src/target_features.rs
+index da0e7eec89bcd2c4beff06a424b22cb63bea6a3d..04d3fe045c10a959d19e81b502b63b13a5f67f89 100644
+--- a/compiler/rustc_target/src/target_features.rs
++++ b/compiler/rustc_target/src/target_features.rs
+@@ -997,6 +997,15 @@ pub fn toggle_allowed(&self) -> Result<(), &'static str> {
+     // tidy-alphabetical-end
+ ];
+ 
++static MOS_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
++    // tidy-alphabetical-start
++    // llvm-mos: give each function's locals fixed addresses instead of a soft
++    // stack (on by default); programs whose functions are re-entered from
++    // interrupts turn it off.
++    ("static-stack", Stable, &[]),
++    // tidy-alphabetical-end
++];
++
+ static AVR_FEATURES: &[(&str, Stability, ImpliedFeatures)] = &[
+     // tidy-alphabetical-start
+     ("addsubiw", Unstable(sym::avr_target_feature), &[]),
+@@ -1080,6 +1089,7 @@ pub fn all_rust_features() -> impl Iterator<Item = (&'static str, Stability)> {
+         .chain(SPARC_FEATURES)
+         .chain(M68K_FEATURES)
+         .chain(AVR_FEATURES)
++        .chain(MOS_FEATURES)
+         .cloned()
+         .map(|(f, s, _)| (f, s))
+ }
+@@ -1112,6 +1122,7 @@ macro_rules! check_arch_feats {
+     check_arch_feats!("sparc", SPARC_FEATURES);
+     check_arch_feats!("m68k", M68K_FEATURES);
+     check_arch_feats!("avr", AVR_FEATURES);
++    check_arch_feats!("mos", MOS_FEATURES);
+     arches.sort();
+     arches.dedup();
+     arches
+@@ -1194,8 +1205,9 @@ pub fn rust_target_features(&self) -> &'static [(&'static str, Stability, Implie
+             Arch::Sparc | Arch::Sparc64 => SPARC_FEATURES,
+             Arch::M68k => M68K_FEATURES,
+             Arch::Avr => AVR_FEATURES,
++            Arch::Mos => MOS_FEATURES,
+             Arch::Xtensa => XTENSA_FEATURES,
+-            Arch::AmdGpu | Arch::Mos | Arch::Msp430 | Arch::SpirV | Arch::Other(_) => &[],
++            Arch::AmdGpu | Arch::Msp430 | Arch::SpirV | Arch::Other(_) => &[],
+         }
+     }
+ 
