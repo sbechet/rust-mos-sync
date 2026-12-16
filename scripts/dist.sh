@@ -32,6 +32,14 @@ fi
 [ -x "$stage_dir/bin/cargo" ] || die "cargo missing from $stage_dir/bin and $tools_bin"
 
 out="$WORK/rust-mos-$channel-$host.tar.xz"
-tar -C "$stage_dir" -cJf "$out" .
+# Bootstrap links lib/rustlib/{src,rustc-src}/rust in the stage sysroot to
+# this machine's source tree, a path that does not exist where the tarball is
+# installed. Leave both links out, and ship the library sources themselves
+# (rust-src) in place of the first: cargo -Z build-std and rust-analyzer read
+# them.
+[ -f "$WORK/rust/library/core/src/lib.rs" ] || die "$WORK/rust/library missing; run fetch.sh and apply.sh"
+tar --exclude=./lib/rustlib/src/rust --exclude=./lib/rustlib/rustc-src/rust \
+    -C "$stage_dir" -cJf "$out" . \
+    --transform 's,^library,lib/rustlib/src/rust/library,' -C "$WORK/rust" library
 log "toolchain packaged: $out ($(du -h "$out" | cut -f1))"
 echo "$out"
